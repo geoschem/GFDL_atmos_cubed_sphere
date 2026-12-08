@@ -871,7 +871,8 @@ subroutine offline_tracer_advection(q, pleB, pleA, mfx, mfy, cx, cy, &
                                     gridstruct, flagstruct, bd, domain, &
                                     npx, npy, npz, &
                                     nq, dt, q_split, &
-                                    ak, bk, ptop, remap_to_met_ple)
+                                    ak, bk, ptop, remap_to_met_ple, &
+                                    pleadv) ! GCHP: added argument pleadv
 
       use fv_mapz_mod,        only: mapn_tracer
       use fv_fill_mod,        only: fillz
@@ -898,6 +899,9 @@ subroutine offline_tracer_advection(q, pleB, pleA, mfx, mfy, cx, cy, &
       real,    optional, intent(IN) :: ak(npz+1), bk(npz+1)          ! Hybrid coefficients (top-down)
       real,    optional, intent(IN) :: ptop                          ! Model top pressure [Pa]
       logical, optional, intent(IN) :: remap_to_met_ple              ! Remap onto met pleA? Default .true.
+
+      ! GCHP: add optional argument pleadv
+      real, optional, intent(OUT) :: pleadv(bd%is:bd%ie,bd%js:bd%je,npz+1) ! DELP after adv_core
 
 ! Local Arrays
       real ::   xL(bd%isd:bd%ied+1,bd%jsd:bd%jed  ,npz)  ! X-Dir for MPP Updates
@@ -999,6 +1003,20 @@ subroutine offline_tracer_advection(q, pleB, pleA, mfx, mfy, cx, cy, &
                         flagstruct%hord_tr, q_split, dt, 0, i_pack, &
                         flagstruct%nord_tr, flagstruct%trdm2, flagstruct%lim_fac, dpA=dpA)
     endif
+
+    ! GCHP: Build post-advection pressure edges if requested. The top
+    ! matches pe1 in the remap below: ptop when remapping onto hybrid
+    ! levels at the post-advection surface pressure, otherwise pleB's top.
+    if (present(pleadv)) then
+       if (use_met_ple) then
+          pleadv(:,:,1) = pleB(:,:,1)
+       else
+          pleadv(:,:,1) = ptopL
+       endif
+       do k=2,npz+1
+          pleadv(:,:,k) = pleadv(:,:,k-1) + dpA(:,:,k-1)
+       end do
+    end if
 
 !------------------------------------------------------------------
 ! Re-Map constituents
