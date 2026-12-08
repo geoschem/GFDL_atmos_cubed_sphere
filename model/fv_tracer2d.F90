@@ -82,6 +82,10 @@ public :: tracer_2d, tracer_2d_nested, tracer_2d_1L, offline_tracer_advection
 
 real, allocatable, dimension(:,:,:) :: nest_fx_west_accum, nest_fx_east_accum, nest_fx_south_accum, nest_fx_north_accum
 
+! GCHP: parameters rescale_trop_only and show_scaling
+logical, parameter :: rescale_trop_only=.True.
+logical, parameter :: show_scaling=.False. ! Set to true to print scaling
+
 contains
 
 !>@brief The subroutine 'tracer_2d_1L' performs 2-D horizontal-to-lagrangian transport.
@@ -932,6 +936,9 @@ subroutine offline_tracer_advection(q, pleB, pleA, mfx, mfy, cx, cy, &
 
       real :: scalingFactor
 
+      ! GCHP: define kStart
+      integer :: kStart
+
       type(group_halo_update_type), save :: i_pack
 
       integer :: is,  ie,  js,  je
@@ -1021,7 +1028,24 @@ subroutine offline_tracer_advection(q, pleB, pleA, mfx, mfy, cx, cy, &
 !------------------------------------------------------------------
 ! Re-Map constituents
 !------------------------------------------------------------------
-       kord_tracers = flagstruct%kord_tr
+
+    ! GCHP: rescale trop only. kStart is the first layer whose bottom edge
+    ! has bk > 0, i.e. the top of the hybrid region (41 on the GEOS 72-level
+    ! grid). Layers 1:kStart-1 are pure pressure and are not rescaled.
+    kStart = 1
+    if (rescale_trop_only) then
+       if (.not. present(bk)) call mpp_error(FATAL, &
+            'offline_tracer_advection: bk is required when rescale_trop_only is .true.')
+       kStart = 0
+       do k=1,npz
+          if (bk(k+1) > 0.) then
+             kStart = k
+             exit
+          endif
+       enddo
+    endif
+
+    kord_tracers = flagstruct%kord_tr
 !$OMP parallel do default(none) shared(is,ie,isd,ied,js,je,jsd,jed,npz,nq, &
 !$OMP                                  pleB,dpA,pleA,q3,flagstruct,kord_tracers, &
 !$OMP                                  akL,bkL,ptopL,use_met_ple) &
@@ -1062,15 +1086,116 @@ subroutine offline_tracer_advection(q, pleB, pleA, mfx, mfy, cx, cy, &
 
        ! Rescale tracers based on pleA at destination timestep
        !------------------------------------------------------
-       do iq=1,nq
-            ! Scale tracers
-            !---------------
-            scalingFactor = calcScalingFactor(q(is:ie,js:je,1:npz,iq), q3(is:ie,js:je,1:npz,iq), pleB, pleA, &
-                              npz, domain, gridstruct, flagstruct, bd)
-            q(is:ie,js:je,1:npz,iq) = q3(is:ie,js:je,1:npz,iq) * scalingFactor
-       enddo
+       !do iq=1,nq
+       !     ! Scale tracers
+       !     !---------------
+       !     scalingFactor = calcScalingFactor(q(is:ie,js:je,1:npz,iq), q3(is:ie,js:je,1:npz,iq), pleB, pleA, &
+       !                       npz, domain, gridstruct, flagstruct, bd)
+       !     q(is:ie,js:je,1:npz,iq) = q3(is:ie,js:je,1:npz,iq) * scalingFactor
+       !enddo
+       ! GCHP: rescale trop only
+       if (rescale_trop_only) then
+          do iq=1,nq
+               ! Scale tracers
+               !---------------
+               scalingFactor = calcScalingFactorTrop(q(is:ie,js:je,1:npz,iq), q3(is:ie,js:je,1:npz,iq), pleB, pleA, &
+                                 npz, domain, gridstruct, flagstruct, kstart, bd)
+               q(is:ie,js:je,1:(kStart-1),iq) = q3(is:ie,js:je,1:(kStart-1),iq)
+               q(is:ie,js:je,kStart:npz,iq) = q3(is:ie,js:je,kStart:npz,iq) * scalingFactor
+               if (show_scaling.and.is_master()) then
+                  write(*,'(a,I3,a,E16.5E4)') ' FV3 scaling error for tracer ', iq, ': ', &
+                      (scalingFactor - 1.0)
+               end if
+          enddo
+       else
+          do iq=1,nq
+               ! Scale tracers
+               !---------------
+               scalingFactor = calcScalingFactor(q(is:ie,js:je,1:npz,iq), q3(is:ie,js:je,1:npz,iq), pleB, pleA, &
+                                 npz, domain, gridstruct, flagstruct, bd)
+               q(is:ie,js:je,1:npz,iq) = q3(is:ie,js:je,1:npz,iq) * scalingFactor
+               if (show_scaling.and.is_master()) then
+                  write(*,'(a,I3,a,E16.5E4)') ' FV3 scaling error for tracer ', iq, ': ', &
+                      (scalingFactor - 1.0)
+               end if
+          enddo
+       endif
 
 end subroutine offline_tracer_advection
+
+!------------------------------------------------------------------------------------
+
+         ! Added for GCHP to limit scaling to troposphere
+         ! This is a copy of function calcScalingFactor except where differences are noted
+         function calcScalingFactorTrop(q1, q2, ple1, ple2, npz, domain, gridstruct, flagstruct, kstart, bd) result(scaling)
+         integer, intent(in) :: npz
+         integer, intent(in) :: kstart
+         type(fv_grid_bounds_type), intent(IN   ) :: bd
+         real, intent(in) :: q1(bd%is:bd%ie,bd%js:bd%je,npz)
+         real, intent(in) :: q2(bd%is:bd%ie,bd%js:bd%je,npz)
+         real, intent(in) :: ple1(bd%is:bd%ie,bd%js:bd%je,npz+1)
+         real, intent(in) :: ple2(bd%is:bd%ie,bd%js:bd%je,npz+1)
+         type(domain2D), intent(INOUT) :: domain
+         type(fv_grid_type), intent(IN   ) :: gridstruct
+         type(fv_flags_type), intent(INOUT) :: flagstruct
+         real :: scaling
+
+         integer :: k
+         real(REAL8)     :: qsum1(bd%is:bd%ie,bd%js:bd%je)
+         real(REAL8)     :: qsum2(bd%is:bd%ie,bd%js:bd%je)
+         real(REAL8)     :: qsum3(bd%is:bd%ie,bd%js:bd%je)
+         real(REAL8)     :: tempsum(bd%is:bd%ie,bd%js:bd%je)
+         real(REAL8)     :: globalSums(3)
+         real(REAL8), parameter :: TINY_DENOMINATOR = tiny(1.d0)
+         real(REAL8)     :: scalingR8
+
+         !-------
+         ! Compute partial sum on local array first to minimize communication.
+         ! This algorithm will not be strongly repdroducible under changes do domain
+         ! decomposition, but uses far less communication bandwidth (and memory BW)
+         ! then the preceding implementation.
+         !-------
+         qsum1(:,:) = 0.d0
+         qsum2(:,:) = 0.d0
+         qsum3(:,:) = 0.d0
+         tempSum(:,:) = 0.d0
+         do k=1,npz
+            qsum1(:,:) = qsum1(:,:) + q1(:,:,k) * (ple1(:,:,k+1)-ple1(:,:,k))
+            tempSum(:,:) = q2(:,:,k) * (ple2(:,:,k+1)-ple2(:,:,k))
+            qsum2(:,:) = qsum2(:,:) + tempSum
+            if (k.lt.kStart) then
+               ! In stratosphere
+               qsum3(:,:) = qsum3(:,:) + tempSum
+            endif
+         enddo
+
+         ! Get total pre-advection mass, total post-advection mass, and total
+         ! stratospheric mass after advection
+
+         ! numerator: total mass based on advected air
+         globalSums(1) = g_sum_r8(domain, qsum1, bd%is,bd%ie, bd%js,bd%je, 0, &
+                                  gridstruct%area_64(bd%is:bd%ie,bd%js:bd%je), 1)
+
+         ! denominator: total mass based on met field pressures after advection
+         globalSums(2) = g_sum_r8(domain, qsum2, bd%is,bd%ie, bd%js,bd%je, 0, &
+                                  gridstruct%area_64(bd%is:bd%ie,bd%js:bd%je), 1)
+
+         ! Total stratospheric mass after advection
+         globalSums(3) = g_sum_r8(domain, qsum3, bd%is,bd%ie, bd%js,bd%je, 0, &
+                                  gridstruct%area_64(bd%is:bd%ie,bd%js:bd%je), 1)
+
+         ! Subtract stratospheric mass
+         globalSums(1) = globalSums(1) - globalSums(3)
+         globalSums(2) = globalSums(2) - globalSums(3)
+
+         if (globalSums(2) > TINY_DENOMINATOR) then
+            scalingR8 =  globalSums(1) / globalSums(2)
+            scaling = scalingR8
+         else
+            scaling = 1.0
+         end if
+
+         end function calcScalingFactorTrop
 
 !------------------------------------------------------------------------------------
 
